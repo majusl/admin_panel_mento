@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Only the exact script and style below may run. If you edit either, update its sha256 hash. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-b5oKpPsMpHLeynvIux5lcBXAZlY4YWqDuOyyRHJ//GI='; style-src 'sha256-F1GZEga1T50pbE9JkAgdICTBHqU4lRtBslFVoM0DU1o='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin Panel</title>
+
+<!-- ============ STYLES (hash-locked by the policy above) ============ -->
+<style>
+  body { font-family: sans-serif; max-width: 800px; margin: 20px auto; padding: 0 12px; }
+  section { margin-bottom: 24px; }
+  .counters { display: flex; gap: 12px; flex-wrap: wrap; }
+  .counter { border: 1px solid #999; padding: 10px; min-width: 150px; }
+  .counter .value { font-size: 2em; }
+  .error { color: red; }
+  li { margin: 4px 0; }
+  table { border-collapse: collapse; width: 100%; margin-top: 10px; }
+  th, td { border: 1px solid #999; padding: 4px 8px; text-align: left; }
+  #jobs-form input { margin: 2px 4px 2px 0; }
+</style>
+<!-- ============ END STYLES ============ -->
+</head>
+<body>
+
+<h1>Admin Panel</h1>
+
+<!-- ===== COUNTERS ===== -->
+<section id="counters">
+  <h2>Jobs</h2>
+  <div class="counters">
+    <div class="counter" data-counter="successful">
+      <div>Successful jobs</div>
+      <div class="value">0</div>
+      <button data-action="inc">+1</button>
+      <button data-action="dec">-1</button>
+    </div>
+    <div class="counter" data-counter="rescheduled">
+      <div>Rescheduled to another date</div>
+      <div class="value">0</div>
+      <button data-action="inc">+1</button>
+      <button data-action="dec">-1</button>
+    </div>
+    <div class="counter" data-counter="cancelled">
+      <div>Cancelled</div>
+      <div class="value">0</div>
+      <button data-action="inc">+1</button>
+      <button data-action="dec">-1</button>
+    </div>
+  </div>
+  <p><button id="reset-counters">Reset all counters</button></p>
+</section>
+
+<!-- ===== BANNED EMAILS ===== -->
+<section id="banned">
+  <h2>Banned emails</h2>
+  <input type="email" id="banned-input" maxlength="254" placeholder="user@example.com">
+  <button id="banned-add">Ban</button>
+  <span class="error" id="banned-error"></span>
+  <ul id="banned-list"></ul>
+</section>
+
+<!-- ===== PROMOTED EMAILS ===== -->
+<section id="promoted">
+  <h2>Promoted emails</h2>
+  <input type="email" id="promoted-input" maxlength="254" placeholder="user@example.com">
+  <button id="promoted-add">Promote</button>
+  <span class="error" id="promoted-error"></span>
+  <ul id="promoted-list"></ul>
+</section>
+
+<!-- ===== JOBS TABLE ===== -->
+<section id="jobs">
+  <h2>Jobs</h2>
+  <div id="jobs-form">
+    <input type="email" id="job-teacher" maxlength="254" placeholder="Teacher email">
+    <input type="email" id="job-student" maxlength="254" placeholder="Student email">
+    <input type="text" id="job-themes" maxlength="500" placeholder="Themes of meeting">
+    <button id="job-add">Add job</button>
+    <span class="error" id="job-error"></span>
+  </div>
+  <p><button id="jobs-export">Export to Excel (.xlsx)</button></p>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Teacher email</th><th>Student email</th><th>Themes of meeting</th><th></th></tr>
+    </thead>
+    <tbody id="jobs-body"></tbody>
+  </table>
+</section>
+
+<script>
+(function () {
+  "use strict";
+  // Refuse to run inside a frame (clickjacking protection)
+  if (window.top !== window.self) { document.body.textContent = "This page cannot be framed."; return; }
+
+  const STORAGE_KEY = "adminPanelState";
+
+  // ---------- State ----------
+  // Stored data is untrusted: anything on this origin (or DevTools) can change it.
+  const MAX_ITEMS = 5000;
+  let state = emptyState();
+  let loadFailed = false;
+
+  function emptyState() {
+    return { counters: { successful: 0, rescheduled: 0, cancelled: 0 }, banned: [], promoted: [], jobs: [] };
+  }
+
+  function sanitize(data) {
+    const clean = emptyState();
+    if (!data || typeof data !== "object") return clean;
+    Object.keys(clean.counters).forEach(function (k) {
+      const n = Math.floor(Number(data.counters && data.counters[k]));
+      if (Number.isSafeInteger(n) && n > 0) clean.counters[k] = n;
+    });
+    ["banned", "promoted"].forEach(function (name) {
+      if (!Array.isArray(data[name])) return;
+      const emails = data[name].filter(function (e) { return typeof e === "string" && isValidEmail(e); }).map(normalize);
+      clean[name] = Array.from(new Set(emails)).slice(0, MAX_ITEMS);
+    });
+    // Banned wins if an email somehow appears in both lists
+    clean.promoted = clean.promoted.filter(function (e) { return !clean.banned.includes(e); });
+    if (Array.isArray(data.jobs)) {
+      clean.jobs = data.jobs.filter(function (j) {
+        return j && [j.teacher, j.student, j.themes].every(function (v) { return typeof v === "string"; }) &&
+          isValidEmail(j.teacher) && isValidEmail(j.student);
+      }).slice(0, MAX_ITEMS).map(function (j) {
+        return { teacher: j.teacher, student: j.student, themes: j.themes.slice(0, 32767) };
+      });
+    }
+    return clean;
+  }
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      state = raw ? sanitize(JSON.parse(raw)) : emptyState();
+      loadFailed = false;
+    } catch (e) {
+      loadFailed = true;   // do not overwrite data we could not read
+      console.warn("Could not load saved state", e);
+    }
+  }
+
+  function save() {
+    if (loadFailed) { alert("Saved data could not be read, so changes are not being saved."); return; }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    catch (e) { console.warn("Could not save state", e); alert("Could not save changes."); }
+  }
+
+  // ---------- Helpers ----------
+  function isValidEmail(email) {
+    return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  }
+
+  function normalize(email) {
+    return email.trim().toLowerCase();
+  }
+
+  // Swap item i with its neighbour (dir = -1 up, +1 down)
+  function moveItem(arr, i, dir) {
+    const j = i + dir;
+    if (j < 0 || j >= arr.length) return false;
+    const tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+    return true;
+  }
+
+  // Creates "Up" / "Down" buttons; disabled at the edges
+  function makeMoveButtons(arr, i, onMoved) {
+    const frag = document.createDocumentFragment();
+    [["\u25B2", -1, "Move up"], ["\u25BC", 1, "Move down"]].forEach(function (b) {
+      const btn = document.createElement("button");
+      btn.textContent = b[0];
+      btn.title = b[2];
+      btn.disabled = (b[1] === -1 && i === 0) || (b[1] === 1 && i === arr.length - 1);
+      btn.addEventListener("click", function () {
+        if (moveItem(arr, i, b[1])) onMoved();
+      });
+      frag.appendChild(btn);
+      frag.appendChild(document.createTextNode(" "));
+    });
+    return frag;
+  }
+
+  // ---------- Counters ----------
+  function renderCounters() {
+    document.querySelectorAll("[data-counter]").forEach(function (el) {
+      el.querySelector(".value").textContent = state.counters[el.dataset.counter];
+    });
+  }
+
+  document.querySelectorAll("[data-counter] button").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const key = btn.closest("[data-counter]").dataset.counter;
+      const delta = btn.dataset.action === "inc" ? 1 : -1;
+      state.counters[key] = Math.max(0, state.counters[key] + delta);
+      save();
+      renderCounters();
+    });
+  });
+
+  document.getElementById("reset-counters").addEventListener("click", function () {
+    if (!confirm("Reset all counters to 0?")) return;
+    state.counters = { successful: 0, rescheduled: 0, cancelled: 0 };
+    save();
+    renderCounters();
+  });
+
+  // ---------- Email lists ----------
+  // listName: "banned" or "promoted"; other: the opposite list
+  function setupList(listName, otherName, removeLabel) {
+    const input = document.getElementById(listName + "-input");
+    const addBtn = document.getElementById(listName + "-add");
+    const errorEl = document.getElementById(listName + "-error");
+    const listEl = document.getElementById(listName + "-list");
+
+    function render() {
+      listEl.textContent = "";
+      state[listName].forEach(function (email, idx) {
+        const li = document.createElement("li");
+        const span = document.createElement("span");
+        span.textContent = email + " ";
+        const btn = document.createElement("button");
+        btn.textContent = removeLabel;
+        btn.addEventListener("click", function () {
+          state[listName] = state[listName].filter(function (e) { return e !== email; });
+          save();
+          renderAll();
+        });
+        li.appendChild(span);
+        li.appendChild(makeMoveButtons(state[listName], idx, function () { save(); renderAll(); }));
+        li.appendChild(btn);
+        listEl.appendChild(li);
+      });
+    }
+
+    function add() {
+      const email = normalize(input.value);
+      errorEl.textContent = "";
+      if (state[listName].length >= MAX_ITEMS) { errorEl.textContent = "This list is full."; return; }
+      if (!isValidEmail(email)) { errorEl.textContent = "Enter a valid email address."; return; }
+      if (state[listName].includes(email)) { errorEl.textContent = "Already in this list."; return; }
+      // An email can't be banned and promoted at the same time
+      state[otherName] = state[otherName].filter(function (e) { return e !== email; });
+      state[listName].push(email);
+      input.value = "";
+      save();
+      renderAll();
+    }
+
+    addBtn.addEventListener("click", add);
+    input.addEventListener("keydown", function (e) { if (e.key === "Enter") add(); });
+
+    return render;
+  }
+
+  const renderBanned = setupList("banned", "promoted", "Unban");
+  const renderPromoted = setupList("promoted", "banned", "Remove");
+
+  // ---------- Jobs table ----------
+  const jobTeacher = document.getElementById("job-teacher");
+  const jobStudent = document.getElementById("job-student");
+  const jobThemes = document.getElementById("job-themes");
+  const jobError = document.getElementById("job-error");
+  const jobsBody = document.getElementById("jobs-body");
+
+  function renderJobs() {
+    jobsBody.textContent = "";
+    state.jobs.forEach(function (job, i) {
+      const tr = document.createElement("tr");
+      [i + 1, job.teacher, job.student, job.themes].forEach(function (value) {
+        const td = document.createElement("td");
+        td.textContent = value;
+        tr.appendChild(td);
+      });
+      const tdBtn = document.createElement("td");
+      tdBtn.appendChild(makeMoveButtons(state.jobs, i, function () { save(); renderAll(); }));
+      const del = document.createElement("button");
+      del.textContent = "Delete";
+      del.addEventListener("click", function () {
+        state.jobs.splice(i, 1);
+        save();
+        renderAll();
+      });
+      tdBtn.appendChild(del);
+      tr.appendChild(tdBtn);
+      jobsBody.appendChild(tr);
+    });
+  }
+
+  function addJob() {
+    const teacher = normalize(jobTeacher.value);
+    const student = normalize(jobStudent.value);
+    const themes = jobThemes.value.trim();
+    jobError.textContent = "";
+
+    if (!isValidEmail(teacher) || !isValidEmail(student)) {
+      jobError.textContent = "Enter valid teacher and student emails."; return;
+    }
+    if (teacher === student) {
+      jobError.textContent = "Teacher and student must be different emails."; return;
+    }
+    if (state.banned.includes(teacher) || state.banned.includes(student)) {
+      jobError.textContent = "One of these emails is banned."; return;
+    }
+    if (!themes) {
+      jobError.textContent = "Enter the themes of the meeting."; return;
+    }
+
+    if (state.jobs.length >= MAX_ITEMS) { jobError.textContent = "The job table is full."; return; }
+
+    state.jobs.push({ teacher: teacher, student: student, themes: themes });
+    jobTeacher.value = jobStudent.value = jobThemes.value = "";
+    save();
+    renderAll();
+  }
+
+  document.getElementById("job-add").addEventListener("click", addJob);
+  [jobTeacher, jobStudent, jobThemes].forEach(function (el) {
+    el.addEventListener("keydown", function (e) { if (e.key === "Enter") addJob(); });
+  });
+
+  // ---------- Export (.xlsx built locally, no third-party code) ----------
+  // Every cell is written as a text string, so "=..." is never run as a formula.
+  function xmlEscape(v) {
+    return String(v)
+      .replace(/[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "")
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function crc32(bytes) {
+    let crc = -1;
+    for (const b of bytes) {
+      crc ^= b;
+      for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xEDB88320 & -(crc & 1));
+    }
+    return (crc ^ -1) >>> 0;
+  }
+
+  // Minimal uncompressed ZIP writer (an .xlsx file is a ZIP of XML files)
+  function zip(files) {
+    const enc = new TextEncoder(), parts = [], central = [];
+    let offset = 0, centralSize = 0;
+    function header(size, fields) {
+      const view = new DataView(new ArrayBuffer(size));
+      let p = 0;
+      fields.forEach(function (f) {
+        if (f[0] === 2) view.setUint16(p, f[1], true); else view.setUint32(p, f[1], true);
+        p += f[0];
+      });
+      return new Uint8Array(view.buffer);
+    }
+    files.forEach(function (file) {
+      const name = enc.encode(file[0]), data = enc.encode(file[1]), crc = crc32(data);
+      const common = [[2, 20], [2, 0], [2, 0], [2, 0], [2, 33], [4, crc], [4, data.length], [4, data.length], [2, name.length], [2, 0]];
+      const local = header(30, [[4, 0x04034b50]].concat(common));
+      const entry = header(46, [[4, 0x02014b50], [2, 20]].concat(common, [[2, 0], [2, 0], [2, 0], [4, 0], [4, offset]]));
+      parts.push(local, name, data);
+      central.push(entry, name);
+      offset += local.length + name.length + data.length;
+      centralSize += entry.length + name.length;
+    });
+    const end = header(22, [[4, 0x06054b50], [2, 0], [2, 0], [2, files.length], [2, files.length], [4, centralSize], [4, offset], [2, 0]]);
+    return new Blob(parts.concat(central, [end]), { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  }
+
+  function buildXlsx(rows) {
+    const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const type = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
+    const sheetRows = rows.map(function (row) {
+      return "<row>" + row.map(function (v) {
+        return '<c t="inlineStr"><is><t xml:space="preserve">' + xmlEscape(v) + "</t></is></c>";
+      }).join("") + "</row>";
+    }).join("");
+    return zip([
+      ["[Content_Types].xml", head + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="' + type + 'sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="' + type + 'worksheet+xml"/></Types>'],
+      ["_rels/.rels", head + '<Relationships xmlns="' + pkg + '"><Relationship Id="rId1" Type="' + rel + '/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+      ["xl/workbook.xml", head + '<workbook xmlns="' + main + '" xmlns:r="' + rel + '"><sheets><sheet name="Jobs" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+      ["xl/_rels/workbook.xml.rels", head + '<Relationships xmlns="' + pkg + '"><Relationship Id="rId1" Type="' + rel + '/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
+      ["xl/worksheets/sheet1.xml", head + '<worksheet xmlns="' + main + '"><cols><col min="1" max="2" width="32" customWidth="1"/>' +
+        '<col min="3" max="3" width="45" customWidth="1"/></cols><sheetData>' + sheetRows + "</sheetData></worksheet>"]
+    ]);
+  }
+
+  document.getElementById("jobs-export").addEventListener("click", function () {
+    const rows = [["Teacher email", "Student email", "Themes of meeting"]]
+      .concat(state.jobs.map(function (j) { return [j.teacher, j.student, j.themes]; }));
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(buildXlsx(rows));
+    a.download = "jobs.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  });
+
+  function renderAll() {
+    renderCounters();
+    renderBanned();
+    renderPromoted();
+    renderJobs();
+  }
+
+  // ---------- Live sync with other pages (e.g. counter-control.html) ----------
+  window.addEventListener("storage", function (e) {
+    if (e.key === STORAGE_KEY || e.key === null) { load(); renderAll(); }
+  });
+
+  // ---------- Init ----------
+  load();
+  renderAll();
+})();
+</script>
+</body>
+</html>

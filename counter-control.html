@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Only the exact script and style below may run. If you edit either, update its sha256 hash. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-gOyyL/0JVvBC0WL8LbB7N7uQnzTFY0YNGZBSvmDYc0Q='; style-src 'sha256-PwSVEZgvglKYAAT2kt4OKy0L73aETbPGk+1dYMS+VA0='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jobs Counter Control</title>
+<style>
+  body { font-family: sans-serif; max-width: 600px; margin: 20px auto; padding: 0 12px; }
+  .row { border: 1px solid #999; padding: 10px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row .name { flex: 1 1 200px; }
+  .row .value { font-size: 1.6em; min-width: 50px; text-align: center; }
+  input[type=number] { width: 70px; }
+  .status { color: #555; font-size: .9em; }
+</style>
+</head>
+<body>
+<h1>Jobs Counter Control</h1>
+<p class="status">Changes here appear in admin-panel.html instantly (same browser, same folder/site).</p>
+<div id="rows"></div>
+<p><button id="reset">Reset all</button></p>
+
+<script>
+(function () {
+  "use strict";
+  // Refuse to run inside a frame (clickjacking protection)
+  if (window.top !== window.self) { document.body.textContent = "This page cannot be framed."; return; }
+
+  const STORAGE_KEY = "adminPanelState";   // same key as admin-panel.html
+  const COUNTERS = [
+    ["successful", "Successful jobs"],
+    ["rescheduled", "Rescheduled to another date"],
+    ["cancelled", "Cancelled"]
+  ];
+
+  // Read the whole shared state, change only the counters, write it back.
+  // Returns null if the data is unreadable, so it never gets overwritten.
+  function readState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return {};
+      const data = JSON.parse(raw);
+      return data && typeof data === "object" && !Array.isArray(data) ? data : null;
+    } catch (e) { console.warn(e); return null; }
+  }
+
+  function toCount(value) {
+    const n = Math.floor(Number(value));
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  }
+
+  function getCounters() {
+    const state = readState();
+    const c = (state && state.counters) || {};
+    const out = {};
+    COUNTERS.forEach(function (k) { out[k[0]] = toCount(c[k[0]]); });
+    return out;
+  }
+
+  function setCounter(key, value) {
+    const state = readState();
+    if (!state) { alert("Saved data could not be read. Nothing was changed."); return; }
+    const counters = getCounters();
+    counters[key] = toCount(value);
+    state.counters = counters;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    catch (e) { console.warn(e); alert("Could not save changes."); }
+    render();
+  }
+
+  function render() {
+    const counters = getCounters();
+    const rows = document.getElementById("rows");
+    rows.textContent = "";
+    COUNTERS.forEach(function (k) {
+      const key = k[0];
+      const row = document.createElement("div");
+      row.className = "row";
+
+      const name = document.createElement("div");
+      name.className = "name";
+      name.textContent = k[1];
+
+      const val = document.createElement("div");
+      val.className = "value";
+      val.textContent = counters[key];
+
+      const dec = document.createElement("button");
+      dec.textContent = "-1";
+      dec.addEventListener("click", function () { setCounter(key, getCounters()[key] - 1); });
+
+      const inc = document.createElement("button");
+      inc.textContent = "+1";
+      inc.addEventListener("click", function () { setCounter(key, getCounters()[key] + 1); });
+
+      const input = document.createElement("input");
+      input.type = "number"; input.min = 0; input.value = counters[key];
+
+      const setBtn = document.createElement("button");
+      setBtn.textContent = "Set";
+      setBtn.addEventListener("click", function () { setCounter(key, input.value); });
+
+      [name, dec, val, inc, input, setBtn].forEach(function (el) { row.appendChild(el); });
+      rows.appendChild(row);
+    });
+  }
+
+  document.getElementById("reset").addEventListener("click", function () {
+    if (!confirm("Reset all counters to 0?")) return;
+    COUNTERS.forEach(function (k) { setCounter(k[0], 0); });
+  });
+
+  // Update when the admin panel changes the counters
+  window.addEventListener("storage", function (e) {
+    if (e.key === STORAGE_KEY || e.key === null) render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
